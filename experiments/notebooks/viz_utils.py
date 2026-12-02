@@ -46,8 +46,15 @@ TILE_SOURCES: dict[str, object] = {
     "positron": (cx.providers.CartoDB.Positron          if _CX_AVAILABLE else None),
     # mapa z ulicami, nazwami i POI — kontekst miejski
     "osm":      (cx.providers.OpenStreetMap.Mapnik      if _CX_AVAILABLE else None),
-    # zobrazowanie satelitarne, dziala wszedzie
-    "esri":     (cx.providers.Esri.WorldImagery         if _CX_AVAILABLE else None),
+    # Esri, zobrazowanie satelitarne
+    "esri":        (cx.providers.Esri.WorldImagery      if _CX_AVAILABLE else None),
+    # Esri w wersjach rysowanych, nie zdjeciowych:
+    #   gray   — jasne, neutralne tlo z podpisami, najlepsze pod warstwy kolorystyczne
+    #   street — pelna mapa ulic z nazwami i POI
+    #   topo   — mapa topograficzna, z rzezba terenu
+    "esri_gray":   (cx.providers.Esri.WorldGrayCanvas   if _CX_AVAILABLE else None),
+    "esri_street": (cx.providers.Esri.WorldStreetMap    if _CX_AVAILABLE else None),
+    "esri_topo":   (cx.providers.Esri.WorldTopoMap      if _CX_AVAILABLE else None),
     # ortofotomapa GUGiK — najwyzsza rozdzielczosc nad Lodzia, bywa wolna
     "ortho_pl": (
         "https://mapy.geoportal.gov.pl/wss/service/PZGIK/ORTO/WMTS/StandardResolution"
