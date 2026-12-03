@@ -1,12 +1,12 @@
-import os
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-# Reads from env (Docker) or falls back to local dev defaults
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+psycopg2://urban_user:urban_password@localhost:5433/urban_db"
-)
+# Credentials come from the environment: docker compose sets DATABASE_URL in
+# the containers, on the host src.config.env reads it from .env. There is no
+# hard-coded fallback — a default password in the repository is a leak.
+from src.config.env import database_url
+
+DATABASE_URL = database_url()
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 Session = sessionmaker(bind=engine)

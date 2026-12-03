@@ -1,12 +1,16 @@
+# Wszystkie dane logowania pochodza z pliku .env obok tego pliku. Docker
+# Compose czyta go sam; .env jest w .gitignore, a .env.example pokazuje
+# komplet wymaganych zmiennych. W repozytorium nie ma zadnych hasel.
+
 x-airflow-env: &airflow-env
   AIRFLOW__CORE__EXECUTOR: LocalExecutor
-  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://urban_user:urban_password@postgis:5432/airflow_db
-  AIRFLOW__CORE__FERNET_KEY: 'ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg='
-  AIRFLOW__WEBSERVER__SECRET_KEY: 'urban_platform_secret_key'
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/airflow_db
+  AIRFLOW__CORE__FERNET_KEY: '${AIRFLOW_FERNET_KEY}'
+  AIRFLOW__WEBSERVER__SECRET_KEY: '${AIRFLOW_WEBSERVER_SECRET_KEY}'
   AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
   AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
-  AIRFLOW_CONN_URBAN_DB: postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db
-  DATABASE_URL: postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db
+  AIRFLOW_CONN_URBAN_DB: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/${DB_NAME}
+  DATABASE_URL: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/${DB_NAME}
 
 x-airflow-volumes: &airflow-volumes
   - ./airflow/dags:/opt/airflow/dags
@@ -25,17 +29,17 @@ services:
     image: postgis/postgis:16-3.4
     container_name: urban_platform_db
     environment:
-      POSTGRES_DB: urban_db
-      POSTGRES_USER: urban_user
-      POSTGRES_PASSWORD: urban_password
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
     ports:
       # Bound to loopback only — reachable from the host, not from the network.
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${DB_PORT_EXTERNAL}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U urban_user -d urban_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -58,7 +62,7 @@ services:
       - |
         pip install -r /requirements-airflow.txt --quiet
         airflow db migrate
-        airflow users create --username admin --password admin --firstname Urban --lastname Admin --role Admin --email admin@urban.local || true
+        airflow users create --username "${AIRFLOW_ADMIN_USER}" --password "${AIRFLOW_ADMIN_PASSWORD}" --firstname Urban --lastname Admin --role Admin --email "${AIRFLOW_ADMIN_EMAIL}" || true
     profiles:
       - etl
 
@@ -89,7 +93,8 @@ services:
       <<: *airflow-env
     volumes: *airflow-volumes
     ports:
-      - "8080:8080"
+      # Tylko petla zwrotna: panel Airflow nie jest widoczny z sieci lokalnej.
+      - "127.0.0.1:${AIRFLOW_PORT}:8080"
     depends_on:
       postgis:
         condition: service_healthy
@@ -115,12 +120,12 @@ services:
     environment:
       DB_HOST: postgis
       DB_PORT: 5432
-      DB_NAME: urban_db
-      DB_USER: urban_user
-      DB_PASSWORD: urban_password
-      DATABASE_URL: postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DATABASE_URL: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/${DB_NAME}
     ports:
-      - "8501:8501"
+      - "127.0.0.1:${STREAMLIT_PORT}:8501"
     volumes:
       - .:/app
     depends_on:
@@ -137,7 +142,7 @@ services:
     image: ghcr.io/mlflow/mlflow:v2.19.0
     container_name: urban_platform_mlflow
     ports:
-      - "5000:5000"
+      - "127.0.0.1:${MLFLOW_PORT}:5000"
     volumes:
       - mlflow_data:/mlflow
     command: >
@@ -162,7 +167,7 @@ services:
       dockerfile: docker/python/Dockerfile
     container_name: urban_platform_ml
     environment:
-      DATABASE_URL: postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db
+      DATABASE_URL: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/${DB_NAME}
       MLFLOW_TRACKING_URI: http://mlflow:5000
     volumes:
       - .:/app
@@ -187,7 +192,7 @@ services:
       dockerfile: docker/python/Dockerfile
     container_name: urban_platform_rf
     environment:
-      DATABASE_URL: postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db
+      DATABASE_URL: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@postgis:5432/${DB_NAME}
       MLFLOW_TRACKING_URI: http://mlflow:5000
     volumes:
       - .:/app

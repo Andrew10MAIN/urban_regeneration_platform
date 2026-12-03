@@ -16,11 +16,11 @@ from sqlalchemy import create_engine, Engine
 
 @st.cache_resource
 def get_engine() -> Engine:
-    url = os.environ.get(
-        "DATABASE_URL",
-        "postgresql+psycopg2://urban_user:urban_password@postgis:5432/urban_db",
-    )
-    return create_engine(url, pool_pre_ping=True)
+    # Dane logowania wylacznie ze srodowiska: w kontenerze ustawia je docker
+    # compose z pliku .env, lokalnie czyta je src.config.env.
+    from src.config.env import database_url
+
+    return create_engine(database_url(), pool_pre_ping=True)
 
 
 def _qualify(table: str) -> str:

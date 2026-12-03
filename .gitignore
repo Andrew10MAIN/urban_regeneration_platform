@@ -2,7 +2,11 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+# Sekrety: .env i jego warianty nigdy nie trafiaja do repo,
+# wyjatkiem jest .env.example z samymi wartosciami zastepczymi
 .env
+.env.*
+!.env.example
 .venv/
 venv/
 

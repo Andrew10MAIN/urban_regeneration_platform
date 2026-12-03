@@ -30,13 +30,13 @@ import pandas as pd
 import geopandas as gpd
 from sqlalchemy import create_engine, text
 from geopandas.array import GeometryDtype
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from src.config.env import database_url
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql+psycopg2://urban_user:urban_password@localhost:5433/urban_db",
-)
+DATABASE_URL = database_url()
 
 # ── Result collector ───────────────────────────────────────────────────────────
 

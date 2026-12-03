@@ -29,16 +29,16 @@ from pathlib import Path
 
 import requests
 from sqlalchemy import create_engine, text
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from src.config.env import database_url
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
 ROOT = Path(__file__).resolve().parents[2]
 PENALTIES_DIR = ROOT / "data" / "source" / "offenses_penalties"
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql+psycopg2://urban_user:urban_password@localhost:5433/urban_db",
-)
+DATABASE_URL = database_url()
 
 TIMEOUT = 20  # seconds per HTTP request
 
