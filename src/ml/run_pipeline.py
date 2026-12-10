@@ -170,7 +170,15 @@ def main() -> int:
         t_opt = time.time()
         try:
             from src.ml.optimizer import run as run_optimizer
-            from src.ml.results_writer import save_optimization
+            from src.ml.results_writer import (
+                check_optimization_tables, save_optimization,
+            )
+
+            # Zanim CBC dostanie kilka godzin pracy: czy jest gdzie zapisac
+            # wynik. Drabina zapisuje dopiero na koncu, wiec brakujaca migracja
+            # kosztowalaby caly przebieg.
+            if not args.no_db:
+                check_optimization_tables(engine)
 
             opt_result = run_optimizer(config.optimization, engine)
             log.info(
@@ -192,6 +200,24 @@ def main() -> int:
                 )
             else:
                 log.warning("  No scenario returned an objective value.")
+
+            # Optimised against random allocation of the same budget, averaged
+            # over the whole sweep. A gain near zero would mean the selection
+            # rule adds nothing beyond spending the money somewhere contiguous.
+            totals = getattr(opt_result, "totals_df", None)
+            if totals is not None and not totals.empty:
+                paired = totals.dropna(
+                    subset=["uplift_sum_optimized", "uplift_sum_random"])
+                for (model_id, treatment), grp in paired.groupby(
+                        ["model_id", "treatment"]):
+                    opt_mean = grp["uplift_sum_optimized"].mean()
+                    rnd_mean = grp["uplift_sum_random"].mean()
+                    log.info(
+                        "  %s/%-4s mean uplift total: optimized=%.4f  "
+                        "random=%.4f  gain=%+.4f",
+                        model_id, treatment, opt_mean, rnd_mean,
+                        opt_mean - rnd_mean,
+                    )
 
             if args.no_db:
                 log.info("  --no-db: optimization results NOT written to the database")

@@ -1,0 +1,13 @@
+Outcome,Estimator,Treatment,ATT,95% CI,Placebo max |ATT|,Placebo significant,p (spatial),Verdict,Reason
+urVibBlPr_coun_00000000,Causal forest,Spillover ring,1.048,"[1.015, 1.08]",0.911,84.0,0.02,passes,istotny i przechodzi placebo
+urVibBlPr_coun_00000000,Difference-in-differences,Spillover ring,1.067,"[0.457, 1.677]",0.666,32.0,0.02,passes,istotny i przechodzi placebo
+urVibBlPr_coun_00000000,Causal forest,Directly treated,0.474,"[0.336, 0.611]",0.526,94.0,0.039,rejected,"istotny, ale nie przekracza placebo — odrzucony"
+urVibBlPr_coun_00000000,Difference-in-differences,Directly treated,0.673,"[-0.293, 1.639]",0.629,12.0,0.02,rejected,nieistotny
+urVibEnBl_coun_00000000,Causal forest,Spillover ring,-0.723,"[-1.269, -0.178]",2.924,88.0,0.922,rejected,"istotny, ale nie przekracza placebo — odrzucony"
+urVibEnBl_coun_00000000,Difference-in-differences,Spillover ring,-1.157,"[-3.568, 1.255]",2.383,0.0,0.569,rejected,nieistotny
+urVibEnBl_coun_00000000,Causal forest,Directly treated,0.551,"[-1.537, 2.638]",2.523,44.0,0.902,rejected,nieistotny
+urVibEnBl_coun_00000000,Difference-in-differences,Directly treated,1.325,"[-2.453, 5.102]",1.639,0.0,0.314,rejected,nieistotny
+urVibSCBx_coun_00000000,Causal forest,Spillover ring,0.646,"[0.584, 0.707]",0.995,58.0,0.059,rejected,"istotny, ale nie przekracza placebo — odrzucony"
+urVibSCBx_coun_00000000,Difference-in-differences,Spillover ring,0.162,"[-0.701, 1.024]",0.87,0.0,0.412,rejected,nieistotny
+urVibSCBx_coun_00000000,Causal forest,Directly treated,-0.206,"[-0.295, -0.117]",0.484,88.0,0.686,rejected,"istotny, ale nie przekracza placebo — odrzucony"
+urVibSCBx_coun_00000000,Difference-in-differences,Directly treated,-0.36,"[-2.836, 2.115]",0.475,0.0,0.157,rejected,nieistotny

@@ -99,7 +99,50 @@ optimization:
   # time; at 30 s it failed, at 240 s the earlier queen sweep solved every
   # scenario.
   n_jobs: 2
+  # 240 s. Wydluzanie nie ma tu uzasadnienia w danych.
+  #
+  # Zmierzone na instancji odwzorowujacej ta z pracy (a = 0, kilkaset
+  # kandydatow, spojnosc rook, pierscien queen):
+  #   zachlanny, 0.00 s  -> 21.855
+  #   CBC,       120 s   -> brak rozwiazania calkowitoliczbowego
+  #   CBC,       420 s   -> 14.639
+  # Czyli siedem minut solvera daje wynik o jedna trzecia gorszy niz
+  # konstrukcja liczona natychmiast. Sformulowanie przeplywowe przy zerowym
+  # wektorze efektow bezposrednich jest dla CBC po prostu za trudne w tej
+  # skali, a dokladanie czasu tego nie zmienia.
+  #
+  # CBC zostaje w petli, bo na latwiejszych scenariuszach potrafi domknac
+  # rozwiazanie i bo jego wektor zmiennych grzeje kolejne kroki. Ale czekanie
+  # na niego dluzej niz kilka minut jest kupowaniem niczego.
+  #
+  # 51 x 240 s to okolo 3 h 25 min.
   time_limit: 240
+
+  # Ktore uplifty wolno w ogole optymalizowac.
+  #   att_estimates — do funkcji celu wchodza wylacznie pary (model, ramie)
+  #     z werdyktem passes_placebo_test w results.att_estimates, czyli te,
+  #     ktorych sztuczne leczenie w obszarze kontrolnym nie odtworzylo.
+  #     Wymaga wczesniejszego uruchomienia src/studies/run_studies.py.
+  #   internal — dawne kryterium: rozrzut efektow miedzy blokami wyklucza zero.
+  #     Slabsze, bo nie pyta, czy ten sam efekt pojawilby sie bez programu.
+  significance_source: "att_estimates"
+
+  # Zmienne wynikowe brane pod uwage przez optymalizator.
+  #
+  # Domyslnie byly to cele wszystkich modeli CF z tego pliku, i to nie bylo
+  # niewinne: zbior kandydatow powstaje jako PRZECIECIE pokrycia blokowego
+  # wszystkich wymienionych zmiennych. urVibEnBl jest estymowany na 125
+  # kwartalach, wiec scinal pule kandydatow do 79 — mimo ze oblal test placebo i
+  # ma w funkcji celu wage zero. Optymalizacja rozwazala 79 z 224 kwalifikujacych
+  # sie kwartalow z powodu zmiennej, ktora nic do niej nie wnosila, a kwartal
+  # sasiadujacy z wybranym, lecz spoza puli, nie dostawal zaliczonego efektu
+  # posredniego, bo sasiedztwo tez budowane jest na tym zbiorze.
+  #
+  # Ograniczone do jedynej zmiennej, ktorej uplift przechodzi bramke placebo.
+  # Daje to 283 kwartaly pokrycia, czyli 224 kandydatow po odjeciu 59 juz
+  # objetych programem (18 bezposrednio, 41 w pierscieniu).
+  target_variables:
+    - "urVibBlPr_coun_00000000"
 
   # Contiguity and spillover are different relations, so they use different
   # adjacency rules.
@@ -116,7 +159,18 @@ optimization:
   proximity_criterion: "rook"
   spillover_criterion: "queen"
 
-  spill_on_treated: true         # allow spillover on directly-treated blocks
+  # Czy kwartal bezposrednio leczony moze rowniez zbierac efekt posredni.
+  #
+  # false, bo po tescie placebo w funkcji celu zostal wylacznie uplift ramienia
+  # 1nq: zadna para d1nq nie przeszla, wiec wektor efektow bezposrednich jest
+  # zerowy. Przy true leczony kwartal sasiadujacy z innym leczonym dostawalby
+  # y=1 i wnosil swoje b do funkcji celu — a uplift 1nq oszacowano dla kwartalow
+  # SASIADUJACYCH z leczeniem, nie dla leczonych. Dopoki a bylo niezerowe, byla
+  # to poprawka drugiego rzedu; teraz byloby to jedyne, co funkcja celu liczy,
+  # czyli stosowanie efektu poza jego estymandem.
+  #
+  # Przebiegi OP00000000001-051 (queen, rownolegle) mialy true.
+  spill_on_treated: false        # allow spillover on directly-treated blocks
   n_clusters: 1                  # number of connected components in solution
   # Scale each uplift column by its largest absolute value before the ILP, so
   # the columns are comparable in magnitude while keeping their sign: a block
@@ -127,10 +181,34 @@ optimization:
   # results.optimization_weights_setup and results.uplifts_optimization before
   # writing this sweep.
   #
-  # Off, so that the queen runs OP00000000001-051 stay in the database and can
-  # be compared against the rook ladder. With it off, make sure opt_id_start
-  # does not reuse ids you want to keep — they would be overwritten in place.
+  # Usuwa WSZYSTKIE wiersze z pieciu tabel wynikowych optymalizacji przed
+  # zapisem nowego zakresu. Czyszczenie dzieje sie w tym samym kroku co zapis,
+  # juz po policzeniu calego przebiegu — wiec albo oba sie udaja, albo zadne, i
+  # przerwany solver nie zostawia pustej bazy.
+  #
+  # Wylaczone. Zakres OP00000000101-151 z przebiegu 2026-12-09 23:30 jest
+  # poprawny i ma go nic nie ruszac. Wlacz to tylko wtedy, gdy swiadomie
+  # wyrzucasz wszystkie dotychczasowe optymalizacje; do nadpisania jednego
+  # zakresu to niepotrzebne, bo zapis kazdego scenariusza i tak usuwa najpierw
+  # jego wlasne stare wiersze.
   purge_previous: false
+
+  # Losowy benchmark do results.total_optimized_uplifts.
+  #
+  # Dla kazdego budzetu, dla ktorego ILP znalazl rozwiazanie, pipeline dobiera
+  # n_random_draws losowych alokacji tego samego budzetu i usrednia sumy
+  # upliftow. Kazda alokacja rosnie wszerz od losowego kwartalu: kolejny kwartal
+  # jest losowany z sasiadow dotychczasowego zbioru, dopoki ktorykolwiek miesci
+  # sie w pozostalym budzecie. Dzieki temu zbior jest spojny (to samo
+  # proximity_criterion co w ILP), ma tyle samo klastrow i jest "na styk"
+  # budzetu — dokladnie jak rozwiazanie optymalne. Rozni sie wylacznie sposobem
+  # doboru jednostek, wiec roznica miedzy kolumnami mierzy wartosc samej
+  # optymalizacji, a nie geometrii czy skali programu.
+  #
+  # Liczone w procesie glownym zaraz po drabinie: jedno losowanie to przejscie
+  # wszerz po kilkuset kwartalach, czyli sekundy na caly przebieg wobec minut na
+  # jeden solve ILP. 0 wylacza benchmark.
+  n_random_draws: 50
 
   # Objective-function weights, one per uplift column — i.e. per
   # (target_variable, treatment) pair. Column naming: <target>_<treatment>,

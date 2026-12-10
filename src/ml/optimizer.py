@@ -13,8 +13,11 @@ Steps:
   5. Weight each uplift column (per target_variable + treatment); optionally
      rescale the weights of the significant columns so that they sum to 1
   6. Solve one PuLP CBC ILP per budget scenario, n_jobs at a time
-  7. Return uplifts_final (all scenarios), summary (incl. the real objective
-     function value) and weights_df in long format
+  7. Benchmark every solved scenario against n_random_draws random allocations
+     of the same budget, generated under the same spatial constraints
+  8. Return uplifts_final (all scenarios), summary (incl. the real objective
+     function value), weights_df in long format and totals_df (optimised vs
+     random uplift totals)
 
 The ILP itself is unchanged: maximize the weighted uplift of directly treated
 blocks plus the weighted spillover uplift of their neighbours, subject to a
@@ -43,6 +46,8 @@ class OptimizationResult:
     uplifts_final: pd.DataFrame       # → results.uplifts_optimization
     summary: pd.DataFrame             # → results.optimization_summary
     weights_df: pd.DataFrame          # → results.optimization_weights_setup
+    totals_df: pd.DataFrame           # → results.total_optimized_uplifts
+    selection_df: pd.DataFrame        # → results.optimization_selection
 
 
 def _calculate_effect_significance(df: pd.DataFrame, columns_list: list[str]) -> pd.DataFrame:
@@ -244,7 +249,31 @@ def _solve_scenario(
         if not spill_on_treated:
             prob += y[i] + x[i] <= 1, f"nodouble_{i}"
 
-    # Connectivity: single-commodity flow
+    # Connectivity: single-commodity flow.
+    #
+    # BIG caps the flow on an arc and the supply at a root. The obvious choice
+    # is n, but n is a terrible bound: with the cheapest blocks first, a budget
+    # can only ever pay for max_k of them, and max_k is far below n. A loose
+    # big-M makes the LP relaxation nearly useless — a fractional x of 1/n
+    # already licenses a full unit of flow, hence a full unit of y and of
+    # objective — so CBC gets a hopeless upper bound and branches forever.
+    #
+    # This matters most when the direct-effect vector a is all zeros, which is
+    # what the placebo test leaves when only a spillover uplift survives. Then
+    # nothing in the objective acts on x directly and the whole bound hangs on
+    # how tightly y is tied to x. Measured on an 81-block grid with a = 0 and a
+    # 60 s limit: with BIG = n, CBC found no integer solution at all; with the
+    # bound below it solved to optimality.
+    sorted_costs = np.sort(np.asarray(cost, dtype=float))
+    max_k = int(np.searchsorted(np.cumsum(sorted_costs), cost_limit, side="right"))
+    max_k = max(1, min(n, max_k))
+    BIG = max_k
+
+    # The same bound as an explicit cut. Redundant for feasibility — the budget
+    # constraint already implies it — but it tightens the relaxation, because
+    # the LP can otherwise buy fractions of many blocks at once.
+    prob += pulp.lpSum(x[i] for i in range(n)) <= max_k, "max_cardinality"
+
     for i in range(n):
         inflow  = pulp.lpSum(f[(j, i)] for j in neigh[i])
         outflow = pulp.lpSum(f[(i, j)] for j in neigh[i])
@@ -297,8 +326,51 @@ def _solve_scenario(
             "vector":          None,
         }
 
-    sel  = np.array([int(round(x[i].value() or 0)) for i in range(n)], dtype=bool)
-    spil = np.array([int(round(y[i].value() or 0)) for i in range(n)], dtype=bool)
+    raw_x = np.array([x[i].value() if x[i].value() is not None else 0.0
+                      for i in range(n)], dtype=float)
+    raw_y = np.array([y[i].value() if y[i].value() is not None else 0.0
+                      for i in range(n)], dtype=float)
+
+    sel  = np.round(raw_x).astype(bool)
+    spil = np.round(raw_y).astype(bool)
+
+    # Czy to naprawde rozwiazanie calkowitoliczbowe.
+    #
+    # prob.sol_status potrafi zglosic rozwiazanie calkowite dla punktu, ktory
+    # calkowity nie jest — widzielismy "Optimal" na solve'ach konczacych sie
+    # dokladnie na limicie czasu. Zaokraglenie ulamkowego y w gore dodaje wtedy
+    # bloki, ktorych funkcja celu liczyla tylko czesciowo, i zapisany zbior
+    # przestaje odpowiadac zgloszonej wartosci. Zabezpieczenie budzetowe tego
+    # nie widzi, bo budzet zalezy wylacznie od x.
+    #
+    # Taki solve jest odrzucany jak kazdy nieudany, a NIE przerywa calego
+    # przebiegu: drabina ma wtedy poprzednie rozwiazanie jako kandydata i
+    # zamiast tracic kilka godzin pracy, traci jeden krok.
+    fractionality = max(
+        float(np.abs(raw_x - np.round(raw_x)).max()) if n else 0.0,
+        float(np.abs(raw_y - np.round(raw_y)).max()) if n else 0.0,
+    )
+    objective = pulp.value(prob.objective)
+    recomputed = float(np.asarray(a)[sel].sum() + np.asarray(b)[spil].sum())
+    mismatch = (abs(recomputed - objective)
+                if objective is not None else float("inf"))
+
+    if fractionality > 1e-6 or mismatch > 1e-6:
+        return {
+            "optimization_id": opt_id,
+            "cost_limit":      float(cost_limit),
+            "solver_status":   solver_status,
+            "solution_status": (
+                f"Rejected: fractional={fractionality:.2e}, "
+                f"objective {recomputed:.6f} vs {objective}"
+                if objective is not None
+                else f"Rejected: fractional={fractionality:.2e}, no objective"),
+            "objective":       None,
+            "sel":             empty,
+            "spil":            empty.copy(),
+            "warm_started":    used_warm_start,
+            "vector":          None,
+        }
 
     # Safety net: the budget must hold for the rounded selection as well.
     cost_used = float(np.asarray(cost)[sel].sum())
@@ -315,20 +387,389 @@ def _solve_scenario(
             "vector":          None,
         }
 
-    objective = pulp.value(prob.objective)
-
     return {
         "optimization_id": opt_id,
         "cost_limit":      float(cost_limit),
         "solver_status":   solver_status,
         "solution_status": solution_status,
-        "objective":       None if objective is None else float(objective),
+        # Wartosc przeliczona z rozwiazania calkowitego, nie ta od solvera.
+        # Oba przeszly powyzej kontrole zgodnosci, wiec sa rowne, ale do bazy
+        # trafia ta, ktora da sie odtworzyc z zapisanych blokow.
+        "objective":       float(recomputed),
         "sel":             sel,
         "spil":            spil & ~sel,
         "warm_started":    used_warm_start,
         # full variable vector, so this solution can seed the next budget step
         "vector":          {v.name: v.varValue for v in prob.variables()
                             if v.varValue is not None},
+    }
+
+
+def _induce_spillover(
+    sel: np.ndarray,
+    neigh_spill: dict[int, list[int]],
+) -> np.ndarray:
+    """
+    Blocks that pick up an indirect effect from a selected neighbour.
+
+    Mirrors what the ILP reports: the ring is everything the spillover
+    neighbourhood reaches, minus the directly treated blocks themselves. A
+    treated block may also be a spillover recipient inside the model when
+    spill_on_treated is on, but its indirect uplift is never attributed to the
+    ring, so it is excluded here exactly as in _solve_scenario.
+    """
+    reach = np.zeros_like(sel)
+    for i in np.flatnonzero(sel):
+        for j in neigh_spill[i]:
+            reach[j] = True
+    return reach & ~sel
+
+
+def _random_contiguous_selection(
+    rng: np.random.Generator,
+    cost: np.ndarray,
+    neigh: dict[int, list[int]],
+    cost_limit: float,
+    n_clusters: int,
+) -> np.ndarray:
+    """
+    One random allocation of the budget, under the ILP's spatial constraints.
+
+    n_clusters seed blocks are drawn at random, then the selection grows
+    breadth-first: at every step the candidates are the not-yet-selected
+    neighbours of the current selection whose cost still fits the remaining
+    budget, and one of them is drawn uniformly. Growth stops when no
+    neighbouring block fits any more, which makes the allocation budget-tight —
+    the same property the ILP solution has, since spare budget would always be
+    spent on another block with a positive uplift.
+
+    Candidates adjacent to two different clusters are skipped. Were they
+    allowed, two clusters would fuse and the draw would realise fewer
+    components than the ILP is required to produce, so the comparison would no
+    longer hold the geometry fixed.
+
+    Uses the contiguity neighbourhood (rook by default), not the spillover one,
+    for the same reason the ILP does: a shared corner does not make two blocks
+    one area on the ground.
+    """
+    n = len(cost)
+    sel = np.zeros(n, dtype=bool)
+    label = np.full(n, -1, dtype=np.int64)
+    remaining = float(cost_limit)
+
+    # Seeds. Each is placed in turn against the budget left by the previous
+    # ones, so a tight budget simply yields fewer clusters instead of an
+    # over-budget allocation.
+    for k in range(max(1, n_clusters)):
+        cand = np.flatnonzero((~sel) & (cost <= remaining))
+        if k:
+            cand = np.array(
+                [i for i in cand if not any(label[j] >= 0 for j in neigh[i])],
+                dtype=np.int64,
+            )
+        if cand.size == 0:
+            break
+        seed = int(cand[rng.integers(cand.size)])
+        sel[seed] = True
+        label[seed] = k
+        remaining -= float(cost[seed])
+
+    if not sel.any():
+        return sel
+
+    # Incremental frontier: the unselected blocks adjacent to the selection.
+    # Rebuilding it from scratch each step would make the draw quadratic in the
+    # number of selected blocks for no gain.
+    frontier: set[int] = set()
+    for i in np.flatnonzero(sel):
+        frontier.update(j for j in neigh[i] if not sel[j])
+
+    while frontier:
+        viable: list[int] = []
+        attach: dict[int, int] = {}
+        for j in frontier:
+            if cost[j] > remaining:
+                continue
+            touching = {int(label[i]) for i in neigh[j] if sel[i]}
+            if len(touching) != 1:
+                continue          # bridges two clusters, or touches none
+            viable.append(j)
+            attach[j] = touching.pop()
+        if not viable:
+            break
+
+        pick = viable[int(rng.integers(len(viable)))]
+        sel[pick] = True
+        label[pick] = attach[pick]
+        remaining -= float(cost[pick])
+        frontier.discard(pick)
+        frontier.update(j for j in neigh[pick] if not sel[j])
+
+    return sel
+
+
+def _uplift_sums(
+    sel: np.ndarray,
+    spil: np.ndarray,
+    U_raw: pd.DataFrame,
+    direct_cols: list[str],
+    indirect_cols: list[str],
+) -> dict[tuple[str, str], float]:
+    """
+    Raw uplift totals of one allocation, keyed by (uplift column, treatment).
+
+    Raw means before the sign-preserving rescaling and before the weights: the
+    objective function value is a weighted index on an arbitrary scale, while
+    these sums stay in the units of the outcome variable and can be read as
+    "how much of this outcome the programme buys".
+    """
+    out: dict[tuple[str, str], float] = {}
+    for col in direct_cols:
+        out[(col, "d1nq")] = float(U_raw[col].values[sel].sum())
+    for col in indirect_cols:
+        out[(col, "1nq")] = float(U_raw[col].values[spil].sum())
+    return out
+
+
+def _random_benchmark(
+    config: OptimizationConfig,
+    scenario_results: list[dict],
+    U_raw: pd.DataFrame,
+    direct_cols: list[str],
+    indirect_cols: list[str],
+    cost: np.ndarray,
+    neigh: dict[int, list[int]],
+    neigh_spill: dict[int, list[int]],
+    target_to_model: dict[str, str],
+) -> pd.DataFrame:
+    """
+    Totals of the optimised allocation against a random allocation of the same
+    budget — one row per (scenario, model, treatment).
+
+    For every budget scenario the optimiser solved, n_random_draws random
+    allocations are generated under the identical constraints (same candidate
+    blocks, same costs, same budget, same contiguity criterion, same cluster
+    count, same spillover reach) and their uplift totals averaged. The only
+    difference between the two columns is therefore how the blocks were picked:
+    by predicted uplift, or at random. That isolates what the optimisation
+    itself contributes, as opposed to what simply spending the money on some
+    contiguous part of the city would have delivered.
+
+    Runs in-process straight after the ladder: a draw is a breadth-first walk
+    over a few hundred blocks, so the whole benchmark costs seconds against
+    minutes per ILP solve, and shipping the neighbourhood dicts to worker
+    processes would cost more than it saves.
+    """
+    if config.n_random_draws <= 0:
+        log.info("n_random_draws=0 — random benchmark skipped")
+        return pd.DataFrame(
+            columns=["optimization_id", "model_id", "treatment",
+                     "uplift_sum_optimized", "uplift_sum_random"]
+        )
+
+    rng = np.random.default_rng(config.random_seed)
+    n_draws = int(config.n_random_draws)
+    rows: list[dict] = []
+    diag: list[tuple[str, int, float, int, float]] = []
+
+    for res_k in scenario_results:
+        opt_id = res_k["optimization_id"]
+        limit = float(res_k["cost_limit"])
+
+        optimized = _uplift_sums(
+            res_k["sel"], res_k["spil"], U_raw, direct_cols, indirect_cols,
+        )
+
+        # A scenario that found no integer solution has an all-False selection.
+        # Its optimised totals are zero, which is not a result, so the random
+        # column is left empty rather than inviting a comparison with nothing.
+        solved = res_k["objective"] is not None
+
+        totals: dict[tuple[str, str], float] = {k: 0.0 for k in optimized}
+        n_blocks_sum = 0
+        cost_used_sum = 0.0
+        if solved:
+            for _ in range(n_draws):
+                sel_r = _random_contiguous_selection(
+                    rng, cost, neigh, limit, config.n_clusters,
+                )
+                spil_r = _induce_spillover(sel_r, neigh_spill)
+                for key, value in _uplift_sums(
+                    sel_r, spil_r, U_raw, direct_cols, indirect_cols,
+                ).items():
+                    totals[key] += value
+                n_blocks_sum += int(sel_r.sum())
+                cost_used_sum += float(cost[sel_r].sum())
+
+            diag.append((
+                opt_id,
+                int(res_k["sel"].sum()), float(cost[res_k["sel"]].sum()),
+                round(n_blocks_sum / n_draws), cost_used_sum / n_draws,
+            ))
+
+        for (col, treatment), opt_value in optimized.items():
+            target = col[:-5] if treatment == "d1nq" else col[:-4]
+            rows.append({
+                "optimization_id":      opt_id,
+                "model_id":             target_to_model[target],
+                "treatment":            treatment,
+                "uplift_sum_optimized": opt_value if solved else None,
+                "uplift_sum_random":    (totals[(col, treatment)] / n_draws)
+                                        if solved else None,
+            })
+
+    if diag:
+        log.info(
+            "Random benchmark — %d draws per scenario, budget-tight and "
+            "contiguous (%s, %d cluster(s)):",
+            n_draws, config.proximity_criterion, config.n_clusters,
+        )
+        log.info("  %-15s %-26s %-26s", "scenario", "optimised", "random (mean)")
+        for opt_id, n_opt, c_opt, n_rnd, c_rnd in diag:
+            log.info(
+                "  %-15s %4d blocks / %12.0f  %4d blocks / %12.0f",
+                opt_id, n_opt, c_opt, n_rnd, c_rnd,
+            )
+
+    totals_df = pd.DataFrame(rows)
+    log.info("total_optimized_uplifts: %d row(s)", len(totals_df))
+    return totals_df
+
+
+def _counted_ring(sel: np.ndarray, b: np.ndarray,
+                  neigh_spill: dict[int, list[int]],
+                  spill_on_treated: bool) -> np.ndarray:
+    """
+    Pierscien tak, jak liczy go funkcja celu przy zadanym wyborze.
+
+    Zmienna y jest w modelu ograniczona z gory przez obecnosc leczonego
+    sasiada, ale poza tym swobodna — solver ustawia ja na 1 tylko tam, gdzie
+    uplift jest dodatni, bo ujemny obnizylby cel. Odwzorowanie tego tutaj jest
+    konieczne: inaczej wycena zachlanna liczylaby bloki, ktorych ILP nie liczy,
+    i obie wartosci nie bylyby porownywalne.
+    """
+    reach = np.zeros_like(sel)
+    for i in np.flatnonzero(sel):
+        for j in neigh_spill[i]:
+            reach[j] = True
+    y = reach & (b > 0)
+    if not spill_on_treated:
+        y = y & ~sel
+    return y
+
+
+def _objective_value(sel: np.ndarray, a: np.ndarray, b: np.ndarray,
+                     neigh_spill: dict[int, list[int]],
+                     spill_on_treated: bool) -> float:
+    """Wartosc funkcji celu dla gotowego wyboru — ta sama definicja co w ILP."""
+    y = _counted_ring(sel, b, neigh_spill, spill_on_treated)
+    return float(np.asarray(a)[sel].sum() + np.asarray(b)[y].sum())
+
+
+def _greedy_scenario(cost_limit: float, opt_id: str, a: np.ndarray, b: np.ndarray,
+                     cost: np.ndarray, neigh: dict[int, list[int]],
+                     arcs, n: int, n_clusters: int, spill_on_treated: bool,
+                     time_limit: int, neigh_spill=None, warm_start=None) -> dict:
+    """
+    Rozwiazanie zachlanne: dopuszczalne z konstrukcji, liczone w ulamku sekundy.
+
+    Po co, skoro jest solver. Przy 224 kandydatach CBC z limitem 60 s nie
+    znajdowal rozwiazania calkowitoliczbowego w dwoch scenariuszach na trzy —
+    oddawal pustke, a scenariusz zostawal bez wyniku. Kandydat zachlanny jest
+    zawsze dostepny, wiec zaden budzet nie zostaje bez planu, a drabina ma od
+    czego zaczac, gdy pierwszy krok nie zdazy.
+
+    To NIE jest przyblizenie zastepujace optymalizacje: wchodzi do drabiny jako
+    jeden z kandydatow i wygrywa tylko wtedy, gdy jest lepszy od tego, co
+    znalazl solver. Zwykle przegrywa, co jest poprawnym stanem rzeczy.
+
+    Procedura: od najlepszego dopuszczalnego ziarna, w kazdym kroku dolaczany
+    jest sasiad o najwiekszym przyroscie funkcji celu na zlotowke; gdy zaden
+    przyrost nie jest dodatni, brany jest najtanszy sasiad poprawiajacy cel.
+    Rosniecie konczy sie, gdy zaden sasiad nie miesci sie w budzecie.
+    """
+    if neigh_spill is None:
+        neigh_spill = neigh
+
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    cost = np.asarray(cost, dtype=float)
+
+    sel = np.zeros(n, dtype=bool)
+    label = np.full(n, -1, dtype=np.int64)
+    remaining = float(cost_limit)
+
+    def gain(mask_with: np.ndarray, base: float) -> float:
+        return _objective_value(mask_with, a, b, neigh_spill, spill_on_treated) - base
+
+    # Ziarna: dla kazdego klastra najlepszy pojedynczy blok, ktory sie miesci.
+    for k in range(max(1, n_clusters)):
+        best, best_score = -1, -np.inf
+        for i in range(n):
+            if sel[i] or cost[i] > remaining:
+                continue
+            if k and any(label[j] >= 0 for j in neigh[i]):
+                continue
+            trial = sel.copy()
+            trial[i] = True
+            score = gain(trial, _objective_value(sel, a, b, neigh_spill, spill_on_treated))
+            score = score / max(cost[i], 1.0)
+            if score > best_score:
+                best, best_score = i, score
+        if best < 0:
+            break
+        sel[best] = True
+        label[best] = k
+        remaining -= cost[best]
+
+    if not sel.any():
+        empty = np.zeros(n, dtype=bool)
+        return {
+            "optimization_id": opt_id, "cost_limit": float(cost_limit),
+            "solver_status": "Greedy", "solution_status": "Greedy: no affordable block",
+            "objective": None, "sel": empty, "spil": empty.copy(),
+            "warm_started": False, "vector": None,
+        }
+
+    frontier = {j for i in np.flatnonzero(sel) for j in neigh[i] if not sel[j]}
+    while frontier:
+        base = _objective_value(sel, a, b, neigh_spill, spill_on_treated)
+        best, best_score, best_gain = -1, -np.inf, 0.0
+        for j in frontier:
+            if cost[j] > remaining:
+                continue
+            touching = {int(label[i]) for i in neigh[j] if sel[i]}
+            if len(touching) != 1:
+                continue
+            trial = sel.copy()
+            trial[j] = True
+            g = gain(trial, base)
+            score = g / max(cost[j], 1.0)
+            if score > best_score:
+                best, best_score, best_gain = j, score, g
+        if best < 0:
+            break
+        attach = {int(label[i]) for i in neigh[best] if sel[i]}.pop()
+        sel[best] = True
+        label[best] = attach
+        remaining -= cost[best]
+        frontier.discard(best)
+        frontier.update(j for j in neigh[best] if not sel[j])
+
+    objective = _objective_value(sel, a, b, neigh_spill, spill_on_treated)
+    spil = _counted_ring(sel, b, neigh_spill, spill_on_treated) & ~sel
+    return {
+        "optimization_id": opt_id,
+        "cost_limit": float(cost_limit),
+        "solver_status": "Greedy",
+        "solution_status": "Greedy: feasible construction",
+        "objective": float(objective),
+        "sel": sel,
+        "spil": spil,
+        "warm_started": False,
+        # Bez wektora zmiennych: rozwiazanie zachlanne nie niesie przeplywu ani
+        # korzeni, wiec nie nadaje sie na cieply start dla CBC.
+        "vector": None,
     }
 
 
@@ -361,11 +802,18 @@ def _run_ladder(config: OptimizationConfig, solve_args: dict,
     n_workers = max(1, min(2, config.n_jobs))
     results: list[dict] = []
     incumbent: dict | None = None
+    # Wektor zmiennych do ciepłego startu trzymany ODDZIELNIE od najlepszego
+    # rozwiazania. Zwyciezca kroku bywa kandydatem zachlannym, ktory nie niesie
+    # przeplywu ani korzeni, wiec nie nadaje sie na start dla CBC. Gdyby warm
+    # start szedl z incumbenta, pierwszy wygrany krok zachlanny odcinalby
+    # solverowi ciepły start do konca przebiegu — a to on sprawia, ze CBC w
+    # ogole cokolwiek znajduje na tym sformulowaniu.
+    warm_vector: dict | None = None
 
     for step, (limit, opt_id) in enumerate(zip(budget_limits, opt_ids), start=1):
         branches: list[tuple[str, dict | None]] = []
-        if incumbent is not None:
-            branches.append(("warm", incumbent["vector"]))
+        if warm_vector is not None:
+            branches.append(("warm", warm_vector))
         branches.append(("cold", None))
 
         log.info(
@@ -382,6 +830,13 @@ def _run_ladder(config: OptimizationConfig, solve_args: dict,
             for tag, vector in branches
         )
         candidates = list(zip([tag for tag, _ in branches], solved))
+
+        # Kandydat zachlanny: dopuszczalny z konstrukcji, liczony w ulamku
+        # sekundy. Gwarantuje, ze krok ma wynik nawet wtedy, gdy CBC nie zdazy
+        # znalezc nic — a przy 224 kandydatach i krotkim limicie to sie zdarza.
+        greedy = _greedy_scenario(limit, f"{opt_id}_greedy", **solve_args,
+                                  time_limit=config.time_limit)
+        candidates.append(("greedy", greedy))
 
         if incumbent is not None:
             carried = dict(incumbent)
@@ -419,10 +874,15 @@ def _run_ladder(config: OptimizationConfig, solve_args: dict,
             log.info("      -> kept '%s'", best_tag)
 
         results.append(best)
-        # A failed step must not discard a working incumbent — the next step
-        # can still be seeded from the last solution that did solve.
-        if best.get("vector") and best.get("objective") is not None:
+        # Incumbent do przeniesienia: najlepsze rozwiazanie, niezaleznie od
+        # tego, skad pochodzi — takze zachlanne.
+        if best.get("objective") is not None:
             incumbent = best
+        # Wektor do ciepłego startu: najswiezszy, jaki zwrocil CBC. Krok
+        # wygrany zachlannie go nie unieważnia.
+        for _, res in candidates:
+            if res.get("vector") and res.get("objective") is not None:
+                warm_vector = res["vector"]
 
     return results
 
@@ -530,35 +990,75 @@ def run(config: OptimizationConfig, engine: Engine) -> OptimizationResult:
         len(urban_blocks_d1nq), len(urban_blocks_1nq), len(untreated_ids),
     )
 
-    # ── 5. Significance check ─────────────────────────────────────────────────
-    sel_uplifts = uplifts_df[uplifts_df["model_id"].isin(list_of_models)]
+    # ── 5. Which (model, treatment) pairs may be used ────────────────────────
+    #
+    # The gate is the spatial placebo, not a significance test run here. An
+    # uplift enters the objective only if a fake two-armed treatment placed in
+    # the control area failed to reproduce it — that verdict is computed by
+    # src/studies/run_studies.py and stored in results.att_estimates.
+    #
+    # Falling back to the old in-place dispersion test is possible, but it is a
+    # weaker criterion: it asks whether block-level effects scatter away from
+    # zero, not whether the design would have produced the same effect with no
+    # programme at all.
+    if config.significance_source == "att_estimates":
+        att = pd.read_sql(
+            text("SELECT model_id, target, treatment, att, verdict "
+                 "FROM results.att_estimates"), engine)
+        if att.empty:
+            raise RuntimeError(
+                "results.att_estimates jest pusta — uruchom najpierw "
+                "src/studies/run_studies.py, zeby policzyc placebo.")
 
-    def _pivot_for_sig(block_ids, treatment):
-        return (
-            sel_uplifts[
-                (sel_uplifts["block_id"].isin(block_ids)) &
-                (sel_uplifts["treatment"] == treatment)
-            ]
-            .pivot(index="block_id", columns="model_id", values="uplift")
-            .reset_index()
-        )
+        att = att[att["model_id"].isin(list_of_models)].copy()
+        missing = set(list_of_models) - set(att["model_id"])
+        if missing:
+            raise RuntimeError(
+                f"Brak werdyktu placebo dla modeli {sorted(missing)}. "
+                "Przelicz studies po tym, jak modele CF zostaly zapisane.")
 
-    piv_d1nq = _pivot_for_sig(urban_blocks_d1nq, "d1nq")
-    piv_1nq  = _pivot_for_sig(urban_blocks_1nq,  "1nq")
+        log.info("Placebo verdicts read from results.att_estimates:\n%s",
+                 att[["model_id", "treatment", "att", "verdict"]].to_string(index=False))
+        passed = att[att["verdict"] == "passes_placebo_test"]
+        sign_upl = (passed[["model_id", "treatment", "att"]]
+                    .rename(columns={"model_id": "model"})
+                    .reset_index(drop=True))
+        rejected = att[att["verdict"] != "passes_placebo_test"]
+        if len(rejected):
+            log.info("Excluded by the placebo test: %s",
+                     [f"{r.model_id}/{r.treatment}" for r in rejected.itertuples()])
+    else:
+        sel_uplifts = uplifts_df[uplifts_df["model_id"].isin(list_of_models)]
 
-    sig_d1nq = _calculate_effect_significance(piv_d1nq, list_of_models)
-    sig_d1nq["treatment"] = "d1nq"
-    sig_1nq  = _calculate_effect_significance(piv_1nq,  list_of_models)
-    sig_1nq["treatment"]  = "1nq"
+        def _pivot_for_sig(block_ids, treatment):
+            return (
+                sel_uplifts[
+                    (sel_uplifts["block_id"].isin(block_ids)) &
+                    (sel_uplifts["treatment"] == treatment)
+                ]
+                .pivot(index="block_id", columns="model_id", values="uplift")
+                .reset_index()
+            )
 
-    sign_upl = pd.concat([sig_d1nq, sig_1nq])[
-        ["model", "treatment", "ci_low", "att", "ci_high", "is_significant"]
-    ].reset_index(drop=True)
-    sign_upl = sign_upl[sign_upl["is_significant"]].copy()
-    log.info("Significant (model, treatment) pairs:\n%s", sign_upl.to_string(index=False))
+        piv_d1nq = _pivot_for_sig(urban_blocks_d1nq, "d1nq")
+        piv_1nq  = _pivot_for_sig(urban_blocks_1nq,  "1nq")
+
+        sig_d1nq = _calculate_effect_significance(piv_d1nq, list_of_models)
+        sig_d1nq["treatment"] = "d1nq"
+        sig_1nq  = _calculate_effect_significance(piv_1nq,  list_of_models)
+        sig_1nq["treatment"]  = "1nq"
+
+        sign_upl = pd.concat([sig_d1nq, sig_1nq])[
+            ["model", "treatment", "ci_low", "att", "ci_high", "is_significant"]
+        ].reset_index(drop=True)
+        sign_upl = sign_upl[sign_upl["is_significant"]].copy()
+        log.info("Significant (model, treatment) pairs:\n%s",
+                 sign_upl.to_string(index=False))
 
     if sign_upl.empty:
-        raise RuntimeError("No statistically significant uplift combinations found.")
+        raise RuntimeError(
+            "Zadna para (model, ramie) nie przeszla kryterium — nie ma czego "
+            "optymalizowac.")
 
     # ── 6. Build optimization input matrix ───────────────────────────────────
     untreated_uplifts = (
@@ -637,6 +1137,11 @@ def run(config: OptimizationConfig, engine: Engine) -> OptimizationResult:
                 "Every uplift column is constant across blocks — the objective "
                 "function would be identically zero and the selection arbitrary."
             )
+
+    # Kept before any rescaling: the totals reported in
+    # results.total_optimized_uplifts are in the units of the outcome
+    # variable, not on the index scale the objective function uses.
+    U_raw = U.copy()
 
     if config.normalize:
         # Sign-preserving scaling: divide each column by its largest absolute
@@ -771,6 +1276,11 @@ def run(config: OptimizationConfig, engine: Engine) -> OptimizationResult:
     indirect_targets = [c[:-4] for c in indirect_cols]  # strip "_1nq"
 
     uplift_parts = []
+    # Wybrane kwartaly, zapisywane NIEZALEZNIE od tego, czy ich uplift przeszedl
+    # bramke placebo. W przebiegu z 2026-12-09 zadna para d1nq nie przeszla, wiec
+    # w bazie zostal tylko pierscien, a zbior kwartalow do remontu — czyli
+    # wlasciwy produkt tej pracy — nie zostal utrwalony nigdzie.
+    selection_parts: list[dict] = []
     for res_k in scenario_results:
         direct_blocks    = gdf.loc[res_k["sel"],  "block_id"].unique().tolist()
         spillover_blocks = gdf.loc[res_k["spil"], "block_id"].unique().tolist()
@@ -785,9 +1295,49 @@ def run(config: OptimizationConfig, engine: Engine) -> OptimizationResult:
             (uplifts_tagged["target_id"].isin(indirect_targets)) &
             (uplifts_tagged["block_id"].isin(spillover_blocks))
         ]
+        # ── Niezmienniki, sprawdzane przy KAZDYM scenariuszu ─────────────────
+        #
+        # Przebieg z 2026-12-09 pokazal, ze te dwie liczby moga sie rozjechac:
+        # funkcja celu i maski byly spojne (obj * max|U| zgadzalo sie z suma po
+        # masce), a do results.uplifts_optimization trafil inny zbior blokow —
+        # dla trzech scenariuszy z 51 suma upliftow byla wyzsza, niz pozwala
+        # funkcja celu. Bez kontroli w tym miejscu wyszlo to na jaw dopiero przy
+        # recznym porownaniu z baza, po kilku godzinach solvera.
+        #
+        # Kontrola jest tania i lokalizuje blad dokladnie tam, gdzie powstaje.
+        n_spil_mask = int(res_k["spil"].sum())
+        n_sel_mask = int(res_k["sel"].sum())
+        if len(spillover_blocks) != n_spil_mask or len(direct_blocks) != n_sel_mask:
+            raise RuntimeError(
+                f"{res_k['optimization_id']}: maska mowi o {n_sel_mask} blokach "
+                f"bezposrednich i {n_spil_mask} w pierscieniu, a z gdf wyszlo "
+                f"{len(direct_blocks)} i {len(spillover_blocks)} — zbior blokow "
+                "rozjechal sie z rozwiazaniem solvera."
+            )
+        if len(part_1nq) != len(spillover_blocks) * max(1, len(indirect_targets)):
+            raise RuntimeError(
+                f"{res_k['optimization_id']}: {len(spillover_blocks)} blokow "
+                f"pierscienia i {len(indirect_targets)} zmiennych daje "
+                f"{len(spillover_blocks) * len(indirect_targets)} wierszy, a "
+                f"zlozylo sie {len(part_1nq)} — w results.uplifts trafily "
+                "zduplikowane wiersze albo dwa modele wskazuja na ta sama zmienna."
+            )
+
+        # Zgodnosc funkcji celu z rozwiazaniem calkowitym jest sprawdzana w
+        # _solve_scenario, gdzie dostepny jest pelny wektor y — tutaj maska
+        # pierscienia ma odjete bloki leczone, wiec przy spill_on_treated=True
+        # te same liczby juz by sie nie zgadzaly. Solve niezgodny jest tam
+        # odrzucany i nie dochodzi do tego miejsca.
+
         part = pd.concat([part_d1nq, part_1nq]).copy()
         part["optimization_id"] = res_k["optimization_id"]
         uplift_parts.append(part)
+        selection_parts.extend(
+            [{"optimization_id": res_k["optimization_id"], "block_id": int(b_id),
+              "role": "direct"} for b_id in direct_blocks] +
+            [{"optimization_id": res_k["optimization_id"], "block_id": int(b_id),
+              "role": "spillover"} for b_id in spillover_blocks]
+        )
 
     uplifts_final = (
         pd.concat(uplift_parts)
@@ -834,8 +1384,27 @@ def run(config: OptimizationConfig, engine: Engine) -> OptimizationResult:
     log.info("weights_df: %d rows (%d uplift columns × %d scenarios)",
              len(weights_df), len(weights), len(scenario_results))
 
+    # ── 12. Optimised vs random allocation of the same budget ────────────────
+    totals_df = _random_benchmark(
+        config, scenario_results, U_raw, direct_cols, indirect_cols,
+        cost, neigh, neigh_spill, target_to_model,
+    )
+
+    selection_df = pd.DataFrame(
+        selection_parts,
+        columns=["optimization_id", "block_id", "role"],
+    )
+    log.info(
+        "selection_df: %d wierszy (bezposrednie=%d, pierscien=%d)",
+        len(selection_df),
+        int((selection_df["role"] == "direct").sum()) if len(selection_df) else 0,
+        int((selection_df["role"] == "spillover").sum()) if len(selection_df) else 0,
+    )
+
     return OptimizationResult(
         uplifts_final=uplifts_final,
         summary=opt_summary,
         weights_df=weights_df,
+        totals_df=totals_df,
+        selection_df=selection_df,
     )

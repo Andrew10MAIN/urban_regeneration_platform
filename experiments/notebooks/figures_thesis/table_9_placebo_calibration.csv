@@ -1,0 +1,5 @@
+estimator,treatment,share_significant,draws
+Causal forest,Spillover ring,76.7,150
+Causal forest,Directly treated,75.3,150
+Difference-in-differences,Spillover ring,10.7,150
+Difference-in-differences,Directly treated,4.0,150

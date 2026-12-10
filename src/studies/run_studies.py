@@ -1,8 +1,8 @@
 """
 Comparative causal studies: three estimators on one shared data bundle.
 
-Runs every outcome defined in the ML config ("study") through three estimators
-and a placebo check, then writes the results as CSV. Nothing in src/ml or
+Runs every outcome defined in the ML config ("study") through two estimators
+and a placebo check, then writes the results to the database and as CSV. Nothing in src/ml or
 src/rf is modified — this script only *reads* their config and data loader, so
 all three estimators receive byte-identical inputs: the same confounders, the
 same post-minus-pre target, the same block alignment and the same forest
@@ -15,16 +15,18 @@ Treatment is two-armed, exactly as the loader already provides it:
 
 Estimators
 ----------
+Both are two-armed and share the same inputs — delta y as the outcome, the
+confounders listed for that study in the config, d1nq and 1nq as the treatment
+arms. Only the Causal Forest produces per-block uplifts; DiD gives one
+coefficient per arm, which is why the optimisation consumes Causal Forest
+output and uses DiD as corroboration.
+
 causal_forest : CausalForestDML, constructed exactly as src/ml/model.py does.
 did           : a two-period difference-in-differences. With the target already
                 expressed as a post-minus-pre difference, DiD collapses to
                 OLS of that difference on the treatment dummies and the
                 confounders; the arm coefficients are the DiD estimates.
                 Standard errors are HC1-robust.
-s_learner     : one random forest fitted on [X, d1nq, 1nq]; the effect of an
-                arm on a block is the difference between its prediction with
-                that arm switched on and with both arms off. Same forest
-                hyperparameters as the causal forest.
 
 Placebo
 -------
@@ -68,6 +70,7 @@ Output (default experiments/spatial_models/results/):
 from __future__ import annotations
 
 import argparse
+import datetime
 import logging
 import sys
 import time
@@ -90,7 +93,7 @@ log = logging.getLogger("studies")
 ARMS: dict[int, str] = {0: "d1nq", 1: "1nq"}
 ARM_LABEL: dict[str, str] = {"d1nq": "direct", "1nq": "ring1"}
 
-ESTIMATORS = ("causal_forest", "did", "s_learner")
+ESTIMATORS = ("causal_forest", "did")
 
 
 # ── Estimators ───────────────────────────────────────────────────────────────
@@ -211,67 +214,25 @@ def fit_did(data: DataBundle, hp: dict, seed: int) -> tuple[dict, dict]:
     return result, diag
 
 
-def fit_s_learner(data: DataBundle, hp: dict, seed: int) -> tuple[dict, dict]:
+def fit_drdid(data: DataBundle, hp: dict, seed: int) -> tuple[dict, dict]:
     """
-    Multi-arm S-learner: one model for everything, treatment as a feature.
+    DR DiD Sant'Anny i Zhao — szczegoly i walidacja w src/studies/drdid.py.
 
-    The effect of an arm on a block is the gap between the prediction with that
-    arm switched on and the prediction with both arms off, holding the
-    confounders fixed. Because a single forest has to represent both the
-    baseline and the response to treatment, this estimator is the most exposed
-    of the three to the treatment indicator being drowned out by the
-    confounders — which is precisely why it is worth having in the comparison.
+    Import jest leniwy, bo drdid.py korzysta ze slownika ARMS zdefiniowanego
+    tutaj; import na poziomie modulu zamknalby cykl.
     """
-    from sklearn.ensemble import RandomForestRegressor
-
-    model = RandomForestRegressor(
-        n_estimators=hp["n_estimators"],
-        max_depth=hp.get("max_depth"),
-        min_samples_leaf=hp["min_samples_leaf"],
-        n_jobs=hp.get("n_jobs", 1),
-        random_state=hp["random_state"],
-    )
-    Xd = np.column_stack([np.asarray(data.X, dtype=float), data.T.astype(float)])
-    y = np.asarray(data.Y, dtype=float).ravel()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        model.fit(Xd, y)
-
-    n_conf = np.asarray(data.X).shape[1]
-    base = Xd.copy()
-    base[:, n_conf:] = 0.0
-    y0 = model.predict(base)
-
-    importance = model.feature_importances_
-    diag = {
-        "train_r2": float(model.score(Xd, y)),
-        "importance_d1nq": float(importance[n_conf]),
-        "importance_1nq": float(importance[n_conf + 1]),
-    }
-
-    result = {}
-    for j, arm in ARMS.items():
-        counterfactual = base.copy()
-        counterfactual[:, n_conf + j] = 1.0
-        effects = model.predict(counterfactual) - y0
-        diag[f"zero_effect_share_{arm}"] = float(np.mean(np.abs(effects) < 1e-12))
-        result[arm] = _summarise(effects, data.T[:, j] == 1)
-
-    # Przy plytkich drzewach i nielicznych jednostkach leczonych las potrafi ani
-    # razu nie podzielic po wskazniku leczenia. Efekt wychodzi wtedy dokladnie
-    # zerowy — to wlasciwosc S-learnera, nie blad, ale musi byc widoczna, bo
-    # inaczej zero w tabeli wyglada jak oszacowanie.
-    if importance[n_conf] + importance[n_conf + 1] < 1e-9:
-        log.warning("    s_learner: las nie uzyl ani razu wskaznika leczenia — "
-                    "efekty beda zerowe (drzewa za plytkie wobec liczby "
-                    "jednostek leczonych)")
-    return result, diag
+    from src.studies.drdid import fit_drdid as _impl
+    return _impl(data, hp, seed)
 
 
+# "drdid" jest zarejestrowany, ale swiadomie NIE wchodzi do ESTIMATORS, zeby
+# domyslne zachowanie skryptu sie nie zmienilo. Wlacza sie go jawnie:
+#   python src/studies/run_studies.py --estimators did,drdid
+# albo wola sie go wprost z notebooka.
 FITTERS = {
     "causal_forest": fit_causal_forest,
     "did": fit_did,
-    "s_learner": fit_s_learner,
+    "drdid": fit_drdid,
 }
 
 
@@ -586,6 +547,192 @@ def spatial_placebo(data: DataBundle, hp: dict, estimators: tuple[str, ...],
     return pd.DataFrame(rows), draws_info
 
 
+# ── Persistence ──────────────────────────────────────────────────────────────
+
+DID_PREFIX = "DID"
+DID_MODEL_TYPE = "Difference-in-differences, two treatment arms"
+
+
+def did_model_id(cf_model_id: str) -> str:
+    """
+    Identyfikator modelu DiD odpowiadajacy danemu modelowi CF.
+
+    Numer pozostaje ten sam, zmienia sie wylacznie prefiks, wiec
+    CF00000000002 i DID00000000002 to ten sam outcome, te same confoundery i
+    te same okresy — roznia sie tylko metoda. Dzieki temu results.models
+    czyta sie bez dodatkowej tabeli mapujacej.
+    """
+    digits = cf_model_id.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+    if not digits:
+        raise ValueError(f"model_id bez czesci numerycznej: {cf_model_id!r}")
+    return f"{DID_PREFIX}{digits}"
+
+
+def write_did_model(engine, model_cfg: ModelConfig, data: DataBundle) -> str:
+    """
+    Zapisuje model DiD do results.models i jego regresory do results.features.
+
+    results.hyperparameters zostaje pusta dla DiD — ta metoda nie ma
+    hiperparametrow do nastrojenia. Specyfikacja jest w model_type, a lista
+    kontroli w results.features, wiec przebieg da sie odtworzyc bez nich.
+    """
+    from sqlalchemy import text
+
+    model_id = did_model_id(model_cfg.model_id)
+    run_at = datetime.datetime.now(tz=datetime.timezone.utc)
+
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO results.models
+                (model_id, model_type, random_seed, target_id,
+                 pre_period, post_period, run_at)
+            VALUES (:model_id, :model_type, NULL, :target_id,
+                    :pre_period, :post_period, :run_at)
+            ON CONFLICT (model_id) DO UPDATE SET
+                model_type  = EXCLUDED.model_type,
+                random_seed = EXCLUDED.random_seed,
+                target_id   = EXCLUDED.target_id,
+                pre_period  = EXCLUDED.pre_period,
+                post_period = EXCLUDED.post_period,
+                run_at      = EXCLUDED.run_at
+        """), {
+            "model_id": model_id,
+            "model_type": DID_MODEL_TYPE,
+            "target_id": model_cfg.target_variable,
+            "pre_period": int(data.target_pre_year),
+            "post_period": int(data.target_post_year),
+            "run_at": run_at,
+        })
+
+        conn.execute(text("DELETE FROM results.features WHERE model_id = :m"),
+                     {"m": model_id})
+        rows = [
+            {"model_id": model_id, "feature_no": i, "var_id": var,
+             "year": int(data.confounder_years[var])}
+            for i, var in enumerate(data.actual_confounders)
+        ]
+        if rows:
+            conn.execute(text("""
+                INSERT INTO results.features (model_id, feature_no, var_id, year)
+                VALUES (:model_id, :feature_no, :var_id, :year)
+            """), rows)
+
+    log.info("  results.models: %s (%d regresorow)", model_id, len(rows))
+    return model_id
+
+
+def write_att_estimates(engine, rows: list[dict]) -> int:
+    """Nadpisuje wiersze results.att_estimates dla podanych par model-ramie."""
+    from sqlalchemy import text
+
+    if not rows:
+        return 0
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO results.att_estimates
+                (model_id, target, treatment, att, att_ci_low, att_ci_high,
+                 placebo_spatial_att_absmax, placebo_spatial_share_significant,
+                 p_spatial, verdict, verdict_detail, caveat, run_at)
+            VALUES
+                (:model_id, :target, :treatment, :att, :att_ci_low, :att_ci_high,
+                 :placebo_spatial_att_absmax, :placebo_spatial_share_significant,
+                 :p_spatial, :verdict, :verdict_detail, :caveat, :run_at)
+            ON CONFLICT (model_id, treatment) DO UPDATE SET
+                target                            = EXCLUDED.target,
+                att                               = EXCLUDED.att,
+                att_ci_low                        = EXCLUDED.att_ci_low,
+                att_ci_high                       = EXCLUDED.att_ci_high,
+                placebo_spatial_att_absmax        = EXCLUDED.placebo_spatial_att_absmax,
+                placebo_spatial_share_significant = EXCLUDED.placebo_spatial_share_significant,
+                p_spatial                         = EXCLUDED.p_spatial,
+                verdict                           = EXCLUDED.verdict,
+                verdict_detail                    = EXCLUDED.verdict_detail,
+                caveat                            = EXCLUDED.caveat,
+                run_at                            = EXCLUDED.run_at
+        """), rows)
+    log.info("results.att_estimates: zapisano %d wierszy", len(rows))
+    return len(rows)
+
+
+def write_placebo_draws(engine, df: pd.DataFrame, placebo_type: str) -> int:
+    """
+    Zapisuje pojedyncze losowania placebo do results.placebo_draws.
+
+    Wierszy jest tyle, ile losowan razy estymatory razy ramiona, czyli przy
+    domyslnych 50 losowaniach i trzech studies okolo szescset — tyle wazy caly
+    rozklad, z ktorego powstaje werdykt. Agregaty w results.att_estimates nie
+    wystarczaja, zeby ten rozklad narysowac, a plik CSV nadpisuje sie przy
+    kazdym uruchomieniu, wiec rysunek do pracy nie powinien na nim wisiec.
+
+    Wiersze danego (model, typ placebo) sa najpierw usuwane, a nie tylko
+    nadpisywane. Przebieg z mniejsza liczba losowan zostawilby inaczej ogon
+    poprzedniego, dluzszego rozkladu i histogram mieszalby dwa przebiegi.
+
+    df musi miec kolumny study, estimator, arm, att oraz indeks losowania pod
+    nazwa draw albo permutation. Przedzial, licznosc i flaga istotnosci sa
+    opcjonalne: placebo przestrzenne je zwraca, permutacyjne nie liczy ich dla
+    kazdego losowania, bo do rozkladu referencyjnego potrzebny jest sam punkt.
+    """
+    from sqlalchemy import bindparam, text
+
+    if df is None or df.empty:
+        return 0
+
+    frame = df.copy()
+    if "draw" not in frame.columns:
+        if "permutation" not in frame.columns:
+            raise ValueError(
+                "placebo draws: brak kolumny 'draw' ani 'permutation' — "
+                f"dostepne: {list(frame.columns)}")
+        frame = frame.rename(columns={"permutation": "draw"})
+    for col in ("ci_low", "ci_high", "n", "significant"):
+        if col not in frame.columns:
+            frame[col] = np.nan
+
+    def _f(value):
+        return None if pd.isna(value) else float(value)
+
+    rows: list[dict] = []
+    for r in frame.itertuples():
+        model_id = r.study if r.estimator == "causal_forest" else did_model_id(r.study)
+        rows.append({
+            "model_id":     model_id,
+            "placebo_type": placebo_type,
+            "draw":         int(r.draw),
+            "treatment":    r.arm,
+            "att":          _f(r.att),
+            "att_ci_low":   _f(r.ci_low),
+            "att_ci_high":  _f(r.ci_high),
+            "n_blocks":     None if pd.isna(r.n) else int(r.n),
+            "significant":  None if pd.isna(r.significant) else bool(r.significant),
+        })
+
+    model_ids = sorted({row["model_id"] for row in rows})
+    run_at = datetime.datetime.now(tz=datetime.timezone.utc)
+    for row in rows:
+        row["run_at"] = run_at
+
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM results.placebo_draws "
+                 "WHERE placebo_type = :t AND model_id IN :ids")
+            .bindparams(bindparam("ids", expanding=True)),
+            {"t": placebo_type, "ids": model_ids},
+        )
+        conn.execute(text("""
+            INSERT INTO results.placebo_draws
+                (model_id, placebo_type, draw, treatment, att, att_ci_low,
+                 att_ci_high, n_blocks, significant, run_at)
+            VALUES
+                (:model_id, :placebo_type, :draw, :treatment, :att, :att_ci_low,
+                 :att_ci_high, :n_blocks, :significant, :run_at)
+        """), rows)
+
+    log.info("results.placebo_draws: zapisano %d wierszy (%s, modele %s)",
+             len(rows), placebo_type, model_ids)
+    return len(rows)
+
+
 def _two_sided_p(real: float, draws: np.ndarray) -> float:
     """Randomisation-inference p-value, with the observed value counted in."""
     draws = draws[np.isfinite(draws)]
@@ -640,7 +787,7 @@ def run(config_path: Path, out_dir: Path, *, n_perm: int,
         placebo_mode: str, estimators: tuple[str, ...],
         programme_start: int, studies: list[str] | None,
         n_placebo_draws: int, n_placebo_clusters: int,
-        engine) -> dict[str, pd.DataFrame]:
+        engine, write_db: bool = True) -> dict[str, pd.DataFrame]:
     config = PipelineConfig.from_yaml(config_path)
     model_configs = [m for m in config.model_configs
                      if studies is None or m.model_id in studies]
@@ -686,6 +833,12 @@ def run(config_path: Path, out_dir: Path, *, n_perm: int,
                  data.target_pre_year, data.target_post_year)
         log.info("  traktowane: d1nq=%d  1nq=%d",
                  int((data.T[:, 0] == 1).sum()), int((data.T[:, 1] == 1).sum()))
+
+        # Model CF jest juz w results.models — zapisuje go pipeline ML. Tutaj
+        # dokladamy jego odpowiednik DiD, zeby oba estymatory byly opisane w
+        # bazie tym samym numerem i tym samym zestawem regresorow.
+        if write_db and "did" in estimators:
+            write_did_model(engine, model_cfg, data)
 
         real: dict[str, dict] = {}
         for name in estimators:
@@ -854,38 +1007,77 @@ def run(config_path: Path, out_dir: Path, *, n_perm: int,
     # Progu na p_spatial tez nie stosujemy: przy n losowaniach najmniejsza
     # osiagalna wartosc to 1/(n+1), wiec prog 0.05 bylby testem liczby
     # powtorzen, nie efektu.
-    def _verdict(r) -> str:
-        significant = bool(r.get("significant_permutation")) or bool(r.get("significant_ci"))
+    # Opisy po angielsku, bo trafiaja do results.att_estimates i dalej do
+    # tabel w pracy; sama decyzja jest zwracana osobno jako wartosc logiczna, a
+    # nie odczytywana z poczatku napisu, zeby zmiana brzmienia opisu nigdy nie
+    # mogla przestawic bramki do optymalizacji.
+    def _flag(value) -> bool:
+        """
+        Flaga logiczna, ktora moze byc nieustawiona.
+        Brakujaca wartosc znaczy "nie wiemy", czyli dla decyzji False.
+
+        Potrzebne, bo bool(nan) jest w Pythonie PRAWDZIWE. Kolumna
+        placebo_significant jest pusta, kiedy placebo czasowego nie liczono — w
+        pamieci to None i zwykly if dzialal, ale po przejsciu przez CSV ta sama
+        kolumna ma typ float i wszystkie jej puste wartosci staja sie nan.
+        Goly if odrzucalby wtedy kazda pare z powodu placebo czasowego, ktorego
+        nigdy nie uruchomiono — w tym jedyna pare, ktora przechodzi.
+        """
+        return bool(value) if pd.notna(value) else False
+
+    def _verdict(r) -> tuple[bool, str]:
+        significant = (_flag(r.get("significant_permutation"))
+                       or _flag(r.get("significant_ci")))
         if not significant:
-            return "nieistotny"
+            return False, "not significant"
         if r.get("placebo_spatial_draws", 0) == 0:
-            return "istotny, placebo przestrzenne niedostepne"
+            return False, "significant, spatial placebo unavailable"
         absmax = r.get("placebo_spatial_att_absmax", np.nan)
         if np.isfinite(absmax) and abs(r["att"]) <= absmax:
-            return "istotny, ale nie przekracza placebo — odrzucony"
-        if r.get("placebo_significant"):
-            return "istotny, ale placebo czasowe wychodzi — odrzucony"
-        return "istotny i przechodzi placebo"
+            return False, "significant but does not exceed placebo — rejected"
+        if _flag(r.get("placebo_significant")):
+            return False, "significant but time placebo shows an effect too — rejected"
+        return True, "significant and passes placebo"
 
     def _warning(r) -> str:
         notes = []
         share = r.get("placebo_spatial_share_significant", np.nan)
         if np.isfinite(share) and share > 0.10:
             notes.append(
-                f"sztuczny efekt wychodzi istotny w {share:.0%} losowan — "
-                "przedzial tego estymatora jest zbyt waski, zeby sam w sobie "
-                "swiadczyc o istotnosci")
+                f"fake treatment comes out significant in {share:.0%} of draws — "
+                "this estimator's interval is too narrow to establish "
+                "significance on its own")
         absmax = r.get("placebo_spatial_att_absmax", np.nan)
         if np.isfinite(absmax) and absmax > 0 and abs(r["att"]) < 2 * absmax:
-            notes.append("efekt mniejszy niz dwukrotnosc najwiekszego placebo")
+            notes.append("effect smaller than twice the largest placebo")
         if r.get("placebo_spatial_draws", 0) and r.get("placebo_spatial_draws") < 20:
-            notes.append("mniej niz 20 losowan placebo")
+            notes.append("fewer than 20 placebo draws")
         return "; ".join(notes)
 
     if not summary.empty:
-        summary["verdict"] = summary.apply(_verdict, axis=1)
+        # Dwie kolumny zamiast jednej: verdict ma tylko dwie dopuszczalne
+        # wartosci, bo to on steruje tym, co wejdzie do optymalizacji, a
+        # verdict_detail zachowuje powod decyzji do opisu w pracy.
+        decided = [_verdict(r) for _, r in summary.iterrows()]
+        summary["verdict_detail"] = [detail for _, detail in decided]
+        summary["verdict"] = [
+            "passes_placebo_test" if passed else "not_passes_placebo_test"
+            for passed, _ in decided
+        ]
         summary["caveat"] = summary.apply(_warning, axis=1)
 
+        # model_id niesie zarowno estymator, jak i outcome: CF00000000002 i
+        # DID00000000002 to ten sam study policzony dwiema metodami.
+        summary["model_id"] = [
+            r.study if r.estimator == "causal_forest" else did_model_id(r.study)
+            for r in summary.itertuples()
+        ]
+
+    # CSV przed zapisem do bazy, celowo. Przebieg to kilka minut dopasowan na
+    # losowaniach placebo, a zapis do bazy moze sie wysypac na czyms calkowicie
+    # od nich niezaleznym — brakujacej migracji, zajetym poloczeniu, kluczu
+    # obcym. Wyjatek po zrzuceniu plikow kosztuje ponowne wstawienie wierszy,
+    # wyjatek przed nim kosztuje cale obliczenia.
     out_dir.mkdir(parents=True, exist_ok=True)
     effects.to_csv(out_dir / "effects.csv", index=False)
     placebo.to_csv(out_dir / "placebo.csv", index=False)
@@ -893,6 +1085,42 @@ def run(config_path: Path, out_dir: Path, *, n_perm: int,
     spatial_draws.to_csv(out_dir / "placebo_spatial_draws.csv", index=False)
     summary.to_csv(out_dir / "summary.csv", index=False)
     log.info("zapisano do %s", out_dir)
+
+    if not summary.empty and write_db:
+        run_at = datetime.datetime.now(tz=datetime.timezone.utc)
+        write_att_estimates(engine, [{
+            "model_id": r.model_id,
+            "target": r.target,
+            "treatment": r.arm,
+            "att": None if pd.isna(r.att) else float(r.att),
+            "att_ci_low": None if pd.isna(r.ci_low) else float(r.ci_low),
+            "att_ci_high": None if pd.isna(r.ci_high) else float(r.ci_high),
+            "placebo_spatial_att_absmax":
+                None if pd.isna(r.placebo_spatial_att_absmax)
+                else float(r.placebo_spatial_att_absmax),
+            "placebo_spatial_share_significant":
+                None if pd.isna(r.placebo_spatial_share_significant)
+                else float(r.placebo_spatial_share_significant),
+            "p_spatial": None if pd.isna(r.p_spatial) else float(r.p_spatial),
+            "verdict": r.verdict,
+            "verdict_detail": r.verdict_detail,
+            # Brak uwag zapisywany jako NULL, a nie pusty napis — inaczej
+            # "nie ma zastrzezen" i "zastrzezenie o zerowej dlugosci" byloby
+            # w SQL tym samym.
+            "caveat": r.caveat or None,
+            "run_at": run_at,
+        } for r in summary.itertuples()])
+
+        # Caly rozklad placebo, nie tylko jego agregaty — bez tego rysunku
+        # wrazliwosci nie da sie odtworzyc z samej bazy. Zapis idzie po
+        # write_att_estimates, bo obie tabele wskazuja na results.models i
+        # modele DiD musza byc juz zapisane.
+        for placebo_type, frame in (
+            ("spatial",     spatial_all),
+            ("permutation", placebo),
+        ):
+            if frame is not None and not frame.empty:
+                write_placebo_draws(engine, frame, placebo_type)
 
     return {"effects": effects, "placebo": placebo, "summary": summary,
             "placebo_spatial": spatial_all, "placebo_spatial_draws": spatial_draws}
@@ -929,6 +1157,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="model_id po przecinku; domyslnie wszystkie z configu")
     p.add_argument("--programme-start", type=int, default=2020,
                    help="rok startu programu — granica okna placebo czasowego")
+    p.add_argument("--no-write-db", action="store_true",
+                   help="nie zapisuj modeli DiD ani results.att_estimates; "
+                        "wyniki trafiaja tylko do CSV")
     return p.parse_args(argv)
 
 
@@ -967,12 +1198,14 @@ def main(argv=None) -> int:
         studies=[s.strip() for s in args.studies.split(",")] if args.studies else None,
         n_placebo_draws=args.n_placebo_draws,
         n_placebo_clusters=args.n_placebo_clusters,
-        engine=engine,
+        engine=engine, write_db=not args.no_write_db,
     )
     log.info("=" * 70)
     log.info("GOTOWE w %.1f min", (time.time() - t0) / 60)
-    cols = [c for c in ["study", "estimator", "arm", "att", "significant_ci",
-                        "placebo_spatial_share_significant", "p_spatial", "verdict"]
+    cols = [c for c in ["model_id", "target", "arm", "att",
+                        "placebo_spatial_att_absmax",
+                        "placebo_spatial_share_significant", "p_spatial",
+                        "verdict", "verdict_detail"]
             if c in out["summary"].columns]
     log.info("\n%s", out["summary"][cols].to_string(index=False))
     return 0

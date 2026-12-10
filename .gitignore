@@ -37,3 +37,9 @@ Thumbs.db
 
 # OSM downloaded shapefiles (runtime, too large for repo)
 data/source/osm_latest/
+
+# Zrzuty bazy: kilkanascie megabajtow danych binarnych na zrzut, w tym dane
+# wrazliwe z ankiety miejskiej. Do repozytorium nie wchodza.
+backups/
+*.dump
+*.sql.gz

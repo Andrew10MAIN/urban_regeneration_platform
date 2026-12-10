@@ -11,6 +11,7 @@ Tables written by save_optimization():
   results.uplifts_optimization       — uplifts_final  (ON CONFLICT DO UPDATE)
   results.optimization_summary       — summary        (ON CONFLICT DO UPDATE)
   results.optimization_weights_setup — weights_df     (ON CONFLICT DO UPDATE)
+  results.total_optimized_uplifts    — totals_df      (ON CONFLICT DO UPDATE)
 
 A budget sweep writes one summary row and one weights block per scenario, so
 these three tables hold many optimization_ids at a time. Pass purge=True to
@@ -128,7 +129,20 @@ def save_results(result, engine: Engine) -> dict[str, int]:
 # ── Optimization results ────────────────────────────────────────────────────────
 
 def _upsert_uplifts_optimization(df: pd.DataFrame, engine: Engine) -> int:
+    """
+    Uplifty wchodzace do funkcji celu, per scenariusz.
+
+    Wiersze kazdego zapisywanego optimization_id sa najpierw USUWANE, a nie
+    tylko nadpisywane. Rozwiazanie scenariusza to jeden zbior blokow i tabela
+    ma go odwzorowywac, a nie akumulowac. Przy samym ON CONFLICT DO UPDATE
+    kazdy blok, ktory kiedykolwiek pojawil sie pod tym identyfikatorem,
+    zostawal w bazie na zawsze — a wtedy suma upliftow przestaje odpowiadac
+    funkcji celu. Dokladnie to wyszlo w przebiegu z 2026-12-09: trzy scenariusze
+    z 51 mialy w bazie zbior bedacy suma dwoch roznych rozwiazan, przy
+    poprawnej i spojnej wartosci funkcji celu.
+    """
     rows = df.to_dict(orient="records")
+    opt_ids = sorted(df["optimization_id"].unique().tolist())
     sql = text("""
         INSERT INTO results.uplifts_optimization
             (optimization_id, model_id, block_id, treatment, uplift)
@@ -139,10 +153,17 @@ def _upsert_uplifts_optimization(df: pd.DataFrame, engine: Engine) -> int:
     """)
     total = 0
     with engine.begin() as conn:
+        deleted = conn.execute(
+            text("DELETE FROM results.uplifts_optimization "
+                 "WHERE optimization_id IN :ids")
+            .bindparams(bindparam("ids", expanding=True)),
+            {"ids": opt_ids},
+        ).rowcount or 0
         for i in range(0, len(rows), BATCH):
             conn.execute(sql, rows[i : i + BATCH])
             total += len(rows[i : i + BATCH])
-    log.info("results.uplifts_optimization: upserted %d row(s)", total)
+    log.info("results.uplifts_optimization: usunieto %d starych wierszy, "
+             "zapisano %d dla %d scenariuszy", deleted, total, len(opt_ids))
     return total
 
 
@@ -197,6 +218,116 @@ def _upsert_optimization_weights(df: pd.DataFrame, engine: Engine) -> int:
     return total
 
 
+def _upsert_total_optimized_uplifts(df: pd.DataFrame, engine: Engine) -> int:
+    """
+    Per-scenario uplift totals: the optimised allocation and the mean of the
+    random allocations of the same budget.
+
+    Written after the summary, because the table references
+    results.optimization_summary(optimization_id).
+    """
+    if df.empty:
+        log.info("results.total_optimized_uplifts: nothing to write")
+        return 0
+    rows = df.where(pd.notna(df), None).to_dict(orient="records")
+    sql = text("""
+        INSERT INTO results.total_optimized_uplifts
+            (optimization_id, model_id, treatment,
+             uplift_sum_optimized, uplift_sum_random)
+        VALUES
+            (:optimization_id, :model_id, :treatment,
+             :uplift_sum_optimized, :uplift_sum_random)
+        ON CONFLICT (optimization_id, model_id, treatment) DO UPDATE SET
+            uplift_sum_optimized = EXCLUDED.uplift_sum_optimized,
+            uplift_sum_random    = EXCLUDED.uplift_sum_random
+    """)
+    total = 0
+    with engine.begin() as conn:
+        for i in range(0, len(rows), BATCH):
+            conn.execute(sql, rows[i : i + BATCH])
+            total += len(rows[i : i + BATCH])
+    log.info("results.total_optimized_uplifts: upserted %d row(s)", total)
+    return total
+
+
+OPTIMIZATION_TABLES = (
+    "results.optimization_summary",
+    "results.optimization_weights_setup",
+    "results.uplifts_optimization",
+    "results.total_optimized_uplifts",
+    "results.optimization_selection",
+)
+
+
+def _upsert_optimization_selection(df: pd.DataFrame, engine: Engine) -> int:
+    """
+    Wybrane kwartaly — sama decyzja optymalizatora, bez wzgledu na to, jakie
+    efekty wolno jej bylo przypisac.
+
+    Wiersze danego optimization_id sa najpierw usuwane. Rozwiazanie dla
+    scenariusza jest jednym zbiorem blokow, a nie zbiorem narastajacym: przy
+    zwyklym upsercie powtorzony przebieg, ktory wybral mniej kwartalow,
+    zostawilby po poprzednim resztki i w bazie powstalaby suma dwoch roznych
+    rozwiazan. Tak wlasnie wygladaly skutki bledu z 2026-12-09.
+    """
+    if df is None or df.empty:
+        log.info("results.optimization_selection: nic do zapisu")
+        return 0
+    rows = df.to_dict(orient="records")
+    opt_ids = sorted(df["optimization_id"].unique().tolist())
+    sql = text("""
+        INSERT INTO results.optimization_selection
+            (optimization_id, block_id, role)
+        VALUES (:optimization_id, :block_id, :role)
+        ON CONFLICT (optimization_id, block_id, role) DO NOTHING
+    """)
+    total = 0
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM results.optimization_selection "
+                 "WHERE optimization_id IN :ids")
+            .bindparams(bindparam("ids", expanding=True)),
+            {"ids": opt_ids},
+        )
+        for i in range(0, len(rows), BATCH):
+            conn.execute(sql, rows[i : i + BATCH])
+            total += len(rows[i : i + BATCH])
+    log.info("results.optimization_selection: zapisano %d wierszy dla %d scenariuszy",
+             total, len(opt_ids))
+    return total
+
+
+def check_optimization_tables(engine: Engine) -> None:
+    """
+    Sprawdza, ze wszystkie tabele docelowe istnieja — PRZED uruchomieniem
+    solvera, nie po.
+
+    Drabina zapisuje wyniki dopiero po domknieciu wszystkich scenariuszy, wiec
+    brakujaca migracja ujawniala sie po kilku godzinach pracy CBC, gdy
+    obliczenia byly juz zrobione, a czesc tabel zapisana. To samo sprawdzenie
+    kosztuje tu jedno zapytanie i ratuje caly przebieg.
+    """
+    missing = []
+    with engine.connect() as conn:
+        for qualified in OPTIMIZATION_TABLES:
+            schema, table = qualified.split(".", 1)
+            exists = conn.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = :s AND table_name = :t)"
+            ), {"s": schema, "t": table}).scalar()
+            if not exists:
+                missing.append(qualified)
+    if missing:
+        raise RuntimeError(
+            "Brak tabel w bazie: " + ", ".join(missing) + ". Naloz zalegle "
+            "migracje z docker/postgres/init przed uruchomieniem optymalizacji, "
+            "na przyklad:  docker exec -i urban_platform_db psql -U urban_user "
+            "-d urban_db -f /docker-entrypoint-initdb.d/<plik>.sql"
+        )
+    log.info("Tabele wynikowe optymalizacji: wszystkie %d obecne",
+             len(OPTIMIZATION_TABLES))
+
+
 def purge_optimization(engine: Engine) -> dict[str, int]:
     """
     Delete all rows from the three optimization result tables.
@@ -207,7 +338,11 @@ def purge_optimization(engine: Engine) -> dict[str, int]:
     """
     counts: dict[str, int] = {}
     with engine.begin() as conn:
+        # Order matters: the children of optimization_summary go first, so the
+        # delete does not depend on the cascade being configured.
         for table in (
+            "results.total_optimized_uplifts",
+            "results.optimization_selection",
             "results.uplifts_optimization",
             "results.optimization_weights_setup",
             "results.optimization_summary",
@@ -230,4 +365,8 @@ def save_optimization(result, engine: Engine, purge: bool = False) -> dict[str, 
         "results.optimization_summary":       _upsert_optimization_summary(result.summary, engine),
         "results.optimization_weights_setup": _upsert_optimization_weights(result.weights_df, engine),
         "results.uplifts_optimization":       _upsert_uplifts_optimization(result.uplifts_final, engine),
+        "results.optimization_selection":     _upsert_optimization_selection(
+            getattr(result, "selection_df", pd.DataFrame()), engine),
+        "results.total_optimized_uplifts":    _upsert_total_optimized_uplifts(
+            getattr(result, "totals_df", pd.DataFrame()), engine),
     }

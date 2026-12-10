@@ -83,10 +83,26 @@ class OptimizationConfig:
     # two (and of the previous solution itself). Guarantees a non-decreasing
     # objective. False restores the earlier all-cold parallel sweep.
     sequential: bool = True
+    # Skad brac decyzje, ktore uplifty wolno optymalizowac:
+    #   "att_estimates" — werdykt placebo przestrzennego z results.att_estimates
+    #                     (wymaga wczesniejszego uruchomienia studies)
+    #   "internal"      — dawny test rozrzutu efektow liczony na miejscu
+    significance_source: str = "att_estimates"
     # Scale uplift columns by max|value| before the ILP (sign preserved, so a
     # negative uplift lowers the objective).
     normalize: bool = True
     purge_previous: bool = False
+
+    # Losowy benchmark do results.total_optimized_uplifts. Dla kazdego budzetu
+    # pipeline dobiera n_random_draws losowych alokacji tego samego budzetu —
+    # spojnych, rosnacych wszerz od losowego ziarna, az kolejny kwartal sie nie
+    # mieszcza — i usrednia sumy upliftow. Roznica wobec rozwiazania ILP pokazuje
+    # wartosc samego doboru jednostek, bo wszystkie pozostale ograniczenia sa
+    # identyczne. 0 wylacza benchmark.
+    n_random_draws: int = 50
+    # Ziarno generatora losowego dla benchmarku — ustalone, zeby ta sama
+    # konfiguracja dawala te same liczby przy kazdym uruchomieniu.
+    random_seed: int = 42
 
     normalize_weights: bool = True
     # Weights keyed by uplift column: "<target_variable>_<treatment>"
@@ -138,7 +154,8 @@ class OptimizationConfig:
             f"{limits[0]:,.0f} .. {limits[-1]:,.0f}  step {self.budget_step:,.0f}\n"
             f"  mode={'sequential ladder' if self.sequential else 'parallel'}  "
             f"n_jobs={self.n_jobs}  time_limit={self.time_limit}s\n"
-            f"  contiguity={self.proximity_criterion}  "
+            f"  significance={self.significance_source}  "
+            f"contiguity={self.proximity_criterion}  "
             f"spillover={self.spillover_criterion}  n_clusters={self.n_clusters}  "
             f"normalize={self.normalize}  purge_previous={self.purge_previous}\n"
             f"  targets={self.target_variables}\n"
@@ -217,11 +234,15 @@ class PipelineConfig:
             time_limit=int(opt_raw.get("time_limit", 240)),
             spill_on_treated=opt_raw.get("spill_on_treated", True),
             n_clusters=int(opt_raw.get("n_clusters", 1)),
+            significance_source=str(
+                opt_raw.get("significance_source", "att_estimates")).lower(),
             proximity_criterion=str(opt_raw.get("proximity_criterion", "rook")).lower(),
             spillover_criterion=str(opt_raw.get("spillover_criterion", "queen")).lower(),
             sequential=opt_raw.get("sequential", True),
             normalize=opt_raw.get("normalize", True),
             purge_previous=opt_raw.get("purge_previous", False),
+            n_random_draws=int(opt_raw.get("n_random_draws", 50)),
+            random_seed=int(opt_raw.get("random_seed", raw.get("random_seed", 42))),
             normalize_weights=opt_raw.get("normalize_weights", True),
             uplift_weights={
                 str(k): float(v) for k, v in (opt_raw.get("uplift_weights") or {}).items()
